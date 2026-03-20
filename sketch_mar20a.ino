@@ -75,7 +75,6 @@ String relayNames[RELAY_COUNT];
 
 Schedule schedules[RELAY_COUNT];
 int lastTriggerMinute[RELAY_COUNT] = {-1, -1, -1, -1, -1};
-bool lastTriggerState[RELAY_COUNT] = {false, false, false, false, false}; // Untuk tracking state terakhir
 
 PatternSchedule patternSched;
 bool patternActive = false;
@@ -113,6 +112,7 @@ void onWebSocketEvent(AsyncWebSocket *server, AsyncWebSocketClient *client,
 bool authenticateAdmin(AsyncWebServerRequest *request);
 bool authenticateOperator(AsyncWebServerRequest *request);
 bool authenticateAny(AsyncWebServerRequest *request);
+bool isOperator(AsyncWebServerRequest *request);
 void saveSchedules();
 void loadSchedules();
 void savePatternSchedule();
@@ -188,22 +188,8 @@ void loadSchedules() {
     schedules[i].offM = prefs.getInt(("offM" + String(i)).c_str(), 0);
     schedules[i].enabled = prefs.getBool(("en" + String(i)).c_str(), false);
     schedules[i].name = prefs.getString(("name" + String(i)).c_str(), defaultRelayNames[i]);
-    
-    // Reset last trigger
-    lastTriggerMinute[i] = -1;
-    lastTriggerState[i] = false;
   }
   prefs.end();
-  
-  // Print loaded schedules for debugging
-  Serial.println("Loaded schedules:");
-  for (int i = 0; i < RELAY_COUNT; i++) {
-    if (schedules[i].enabled) {
-      Serial.printf("  Relay %d: ON %02d:%02d - OFF %02d:%02d\n", 
-                    i+1, schedules[i].onH, schedules[i].onM, 
-                    schedules[i].offH, schedules[i].offM);
-    }
-  }
 }
 
 void saveSchedules() {
@@ -305,57 +291,26 @@ String getCurrentDateTime() {
   return String(buffer);
 }
 
-// ================= TIMER FUNCTIONS - PERBAIKAN =================
+// ================= TIMER FUNCTIONS =================
 void checkTimers() {
   if (!sysStatus.rtcOk) return;
   
   DateTime now = rtc.now();
-  int currentHour = now.hour();
   int currentMinute = now.minute();
-  int currentTimeInMinutes = currentHour * 60 + currentMinute;
+  int currentHour = now.hour();
   
   for (int i = 0; i < RELAY_COUNT; i++) {
     if (!schedules[i].enabled) continue;
     
-    int onTime = schedules[i].onH * 60 + schedules[i].onM;
-    int offTime = schedules[i].offH * 60 + schedules[i].offM;
+    if (currentMinute == lastTriggerMinute[i]) continue;
     
-    // Logika untuk jadwal yang melewati tengah malam
-    bool shouldBeOn;
-    if (onTime < offTime) {
-      // Jadwal normal dalam satu hari
-      shouldBeOn = (currentTimeInMinutes >= onTime && currentTimeInMinutes < offTime);
-    } else {
-      // Jadwal melewati tengah malam (misal ON 22:00, OFF 06:00)
-      shouldBeOn = (currentTimeInMinutes >= onTime || currentTimeInMinutes < offTime);
+    if (currentHour == schedules[i].onH && currentMinute == schedules[i].onM) {
+      if (!relayState[i]) setRelay(i, true, "timer");
+      lastTriggerMinute[i] = currentMinute;
     }
     
-    // Cek apakah perlu mengubah state
-    if (shouldBeOn != lastTriggerState[i]) {
-      if (shouldBeOn) {
-        // Waktunya ON
-        if (!relayState[i]) {
-          setRelay(i, true, "timer");
-          Serial.printf("Timer ON: Relay %d at %02d:%02d\n", i+1, currentHour, currentMinute);
-        }
-      } else {
-        // Waktunya OFF
-        if (relayState[i]) {
-          setRelay(i, false, "timer");
-          Serial.printf("Timer OFF: Relay %d at %02d:%02d\n", i+1, currentHour, currentMinute);
-        }
-      }
-      lastTriggerState[i] = shouldBeOn;
-    }
-    
-    // Logika untuk trigger per menit (untuk keperluan logging)
-    if (currentMinute != lastTriggerMinute[i]) {
-      if (currentHour == schedules[i].onH && currentMinute == schedules[i].onM) {
-        Serial.printf("Timer ON time reached for Relay %d\n", i+1);
-      }
-      if (currentHour == schedules[i].offH && currentMinute == schedules[i].offM) {
-        Serial.printf("Timer OFF time reached for Relay %d\n", i+1);
-      }
+    if (currentHour == schedules[i].offH && currentMinute == schedules[i].offM) {
+      if (relayState[i]) setRelay(i, false, "timer");
       lastTriggerMinute[i] = currentMinute;
     }
   }
@@ -414,12 +369,7 @@ void checkPatternSchedule() {
   int startMinutes = patternSched.startHour * 60 + patternSched.startMinute;
   int stopMinutes = patternSched.stopHour * 60 + patternSched.stopMinute;
   
-  bool inSchedule;
-  if (startMinutes <= stopMinutes) {
-    inSchedule = (currentMinutes >= startMinutes && currentMinutes < stopMinutes);
-  } else {
-    inSchedule = (currentMinutes >= startMinutes || currentMinutes < stopMinutes);
-  }
+  bool inSchedule = (currentMinutes >= startMinutes && currentMinutes < stopMinutes);
   
   if (inSchedule && !patternActive) {
     patternActive = true;
@@ -444,6 +394,26 @@ void updateRuntime() {
     }
     lastRuntimeUpdate = now;
   }
+}
+
+// ================= AUTHENTICATION FUNCTIONS =================
+bool authenticateAdmin(AsyncWebServerRequest *request) {
+  return request->authenticate(adminUser, adminPass);
+}
+
+bool authenticateOperator(AsyncWebServerRequest *request) {
+  return request->authenticate(operatorUser, operatorPass);
+}
+
+bool authenticateAny(AsyncWebServerRequest *request) {
+  return authenticateAdmin(request) || authenticateOperator(request);
+}
+
+bool isOperator(AsyncWebServerRequest *request) {
+  if (request->authenticate(operatorUser, operatorPass)) {
+    return !request->authenticate(adminUser, adminPass);
+  }
+  return false;
 }
 
 // ================= WEBSOCKET FUNCTIONS =================
@@ -534,1073 +504,246 @@ void onWebSocketEvent(AsyncWebSocket *server, AsyncWebSocketClient *client,
   }
 }
 
-// ================= AUTHENTICATION =================
-bool authenticateAdmin(AsyncWebServerRequest *request) {
-  return request->authenticate(adminUser, adminPass);
-}
-
-bool authenticateOperator(AsyncWebServerRequest *request) {
-  return request->authenticate(operatorUser, operatorPass);
-}
-
-bool authenticateAny(AsyncWebServerRequest *request) {
-  return authenticateAdmin(request) || authenticateOperator(request);
-}
-
 // ================= WEB SERVER ROUTES =================
 void initWebServer() {
-  // WebSocket
   ws.onEvent(onWebSocketEvent);
   server.addHandler(&ws);
   
-  // Main page with embedded HTML
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
     if (!authenticateAny(request)) {
       return request->requestAuthentication();
     }
     
-    String html = R"rawliteral(
-<!DOCTYPE html>
-<html lang="id">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ESP32 SCADA MASTER</title>
-    <style>
-        * { margin:0; padding:0; box-sizing:border-box; font-family:'Segoe UI',sans-serif; }
-        body { background:linear-gradient(135deg,#667eea 0%,#764ba2 100%); min-height:100vh; padding:20px; }
-        .container { max-width:1400px; margin:0 auto; }
-        
-        .header { 
-            background:white; 
-            border-radius:20px; 
-            padding:20px; 
-            margin-bottom:20px; 
-            box-shadow:0 10px 30px rgba(0,0,0,0.2); 
-            display:flex; 
-            justify-content:space-between; 
-            align-items:center; 
-            flex-wrap:wrap; 
-            gap:15px; 
-        }
-        .logo h1 { color:#333; font-size:24px; }
-        .logo p { color:#666; font-size:14px; }
-        
-        .connection-status {
-            padding:8px 15px;
-            border-radius:25px;
-            font-size:14px;
-            font-weight:bold;
-            display:flex;
-            align-items:center;
-            gap:8px;
-        }
-        .connection-status.connected { background:#4CAF50; color:white; }
-        .connection-status.disconnected { background:#f44336; color:white; }
-        .status-dot {
-            width:10px;
-            height:10px;
-            border-radius:50%;
-            background:white;
-            animation:pulse 2s infinite;
-        }
-        @keyframes pulse { 0% { opacity:1; } 50% { opacity:0.5; } }
-        
-        .datetime { 
-            background:linear-gradient(135deg,#667eea 0%,#764ba2 100%); 
-            color:white; 
-            padding:15px 25px; 
-            border-radius:15px; 
-            text-align:center; 
-        }
-        .datetime .date { font-size:16px; opacity:0.9; }
-        .datetime .time { font-size:28px; font-weight:bold; margin-top:5px; }
-        
-        .stats-grid { 
-            display:grid; 
-            grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); 
-            gap:20px; 
-            margin-bottom:20px; 
-        }
-        .stat-card { 
-            background:white; 
-            border-radius:15px; 
-            padding:20px; 
-            box-shadow:0 5px 15px rgba(0,0,0,0.1); 
-            display:flex; 
-            align-items:center; 
-            gap:15px; 
-            transition:transform 0.3s;
-        }
-        .stat-card:hover { transform:translateY(-5px); }
-        .stat-icon { 
-            width:50px; 
-            height:50px; 
-            border-radius:12px; 
-            display:flex; 
-            align-items:center; 
-            justify-content:center; 
-            font-size:24px; 
-        }
-        .stat-icon.online { background:#4CAF50; color:white; }
-        .stat-icon.total { background:#2196F3; color:white; }
-        .stat-icon.timer { background:#FF9800; color:white; }
-        .stat-icon.heap { background:#9C27B0; color:white; }
-        .stat-info h3 { color:#666; font-size:14px; font-weight:normal; }
-        .stat-info .value { color:#333; font-size:24px; font-weight:bold; }
-        
-        .relay-grid { 
-            display:grid; 
-            grid-template-columns:repeat(auto-fit,minmax(350px,1fr)); 
-            gap:20px; 
-            margin-bottom:20px; 
-        }
-        .relay-card { 
-            background:white; 
-            border-radius:20px; 
-            padding:20px; 
-            box-shadow:0 10px 30px rgba(0,0,0,0.15); 
-            border-left:5px solid #ddd; 
-            transition:all 0.3s; 
-        }
-        .relay-card:hover { transform:translateY(-5px); box-shadow:0 15px 40px rgba(0,0,0,0.2); }
-        .relay-card.active { border-left-color:#4CAF50; }
-        .relay-card.inactive { border-left-color:#f44336; }
-        
-        .relay-header { 
-            display:flex; 
-            justify-content:space-between; 
-            align-items:center; 
-            margin-bottom:15px; 
-        }
-        .relay-name { font-size:18px; font-weight:bold; color:#333; }
-        .relay-badge { 
-            padding:5px 10px; 
-            border-radius:20px; 
-            font-size:12px; 
-            font-weight:bold; 
-        }
-        .badge-on { background:#4CAF50; color:white; }
-        .badge-off { background:#f44336; color:white; }
-        
-        .relay-status { 
-            font-size:32px; 
-            font-weight:bold; 
-            text-align:center; 
-            padding:15px; 
-            border-radius:15px; 
-            margin-bottom:15px; 
-        }
-        .status-on { background:rgba(76,175,80,0.1); color:#4CAF50; }
-        .status-off { background:rgba(244,67,54,0.1); color:#f44336; }
-        
-        .relay-runtime { 
-            text-align:center; 
-            color:#666; 
-            margin-bottom:15px; 
-            font-size:14px; 
-        }
-        
-        .relay-controls { 
-            display:grid; 
-            grid-template-columns:1fr 1fr; 
-            gap:10px; 
-            margin-bottom:15px; 
-        }
-        .btn-on, .btn-off { 
-            padding:12px; 
-            border:none; 
-            border-radius:10px; 
-            font-size:14px; 
-            font-weight:bold; 
-            cursor:pointer; 
-            transition:opacity 0.3s; 
-        }
-        .btn-on { background:#4CAF50; color:white; }
-        .btn-off { background:#f44336; color:white; }
-        .btn-on:disabled, .btn-off:disabled { opacity:0.5; cursor:not-allowed; }
-        
-        .schedule-section { 
-            background:#f8f9fa; 
-            border-radius:15px; 
-            padding:15px; 
-            margin-top:15px;
-            border:1px solid #e0e0e0;
-        }
-        .schedule-title { 
-            font-size:16px; 
-            font-weight:bold; 
-            margin-bottom:15px; 
-            color:#333;
-            display:flex;
-            align-items:center;
-            gap:8px;
-        }
-        .schedule-title i { color:#2196F3; }
-        
-        .time-input-group {
-            background:white;
-            border-radius:10px;
-            padding:12px;
-            margin-bottom:12px;
-            border:1px solid #ddd;
-        }
-        .time-label {
-            font-size:13px;
-            color:#666;
-            margin-bottom:5px;
-            display:block;
-        }
-        .time-input {
-            width:100%;
-            padding:10px;
-            border:2px solid #e0e0e0;
-            border-radius:8px;
-            font-size:16px;
-            font-weight:bold;
-            color:#333;
-            transition:border 0.3s;
-        }
-        .time-input:focus {
-            border-color:#2196F3;
-            outline:none;
-        }
-        
-        .schedule-toggle {
-            display:flex;
-            align-items:center;
-            gap:10px;
-            margin:15px 0;
-            padding:10px;
-            background:white;
-            border-radius:8px;
-            border:1px solid #e0e0e0;
-        }
-        .schedule-toggle input[type="checkbox"] {
-            width:20px;
-            height:20px;
-            cursor:pointer;
-        }
-        .schedule-toggle label {
-            font-weight:bold;
-            color:#333;
-            cursor:pointer;
-            flex:1;
-        }
-        .schedule-status {
-            font-size:12px;
-            padding:3px 8px;
-            border-radius:12px;
-        }
-        .status-enabled { background:#4CAF50; color:white; }
-        .status-disabled { background:#999; color:white; }
-        
-        .btn-save-schedule {
-            width:100%;
-            padding:12px;
-            background:#2196F3;
-            color:white;
-            border:none;
-            border-radius:8px;
-            font-weight:bold;
-            font-size:14px;
-            cursor:pointer;
-            display:flex;
-            align-items:center;
-            justify-content:center;
-            gap:8px;
-            transition:background 0.3s;
-        }
-        .btn-save-schedule:hover { background:#1976D2; }
-        
-        .schedule-preview {
-            margin-top:10px;
-            font-size:13px;
-            color:#666;
-            text-align:center;
-            padding:8px;
-            background:#e3f2fd;
-            border-radius:5px;
-        }
-        
-        .control-panel { 
-            background:white; 
-            border-radius:20px; 
-            padding:20px; 
-            margin-bottom:20px; 
-            box-shadow:0 10px 30px rgba(0,0,0,0.15); 
-        }
-        .panel-title { 
-            font-size:18px; 
-            font-weight:bold; 
-            margin-bottom:20px; 
-            display:flex;
-            align-items:center;
-            gap:10px;
-        }
-        .button-group { 
-            display:flex; 
-            flex-wrap:wrap; 
-            gap:10px; 
-            margin-bottom:20px; 
-        }
-        .action-btn { 
-            padding:12px 20px; 
-            border:none; 
-            border-radius:10px; 
-            font-size:14px; 
-            font-weight:bold; 
-            cursor:pointer; 
-            display:inline-flex; 
-            align-items:center; 
-            gap:8px; 
-            transition:all 0.3s; 
-        }
-        .action-btn:hover { 
-            transform:translateY(-2px);
-            box-shadow:0 5px 15px rgba(0,0,0,0.2);
-        }
-        .btn-primary { background:#2196F3; color:white; }
-        .btn-success { background:#4CAF50; color:white; }
-        .btn-warning { background:#FF9800; color:white; }
-        .btn-danger { background:#f44336; color:white; }
-        .btn-info { background:#00BCD4; color:white; }
-        
-        .pattern-panel { 
-            background:#f5f5f5; 
-            border-radius:15px; 
-            padding:15px; 
-            margin-top:15px;
-            border:2px solid #2196F3;
-        }
-        .pattern-panel h4 { 
-            margin-bottom:10px; 
-            color:#333;
-            display:flex;
-            align-items:center;
-            gap:8px;
-        }
-        .pattern-panel h4 i { color:#2196F3; }
-        .pattern-controls { 
-            display:flex; 
-            flex-wrap:wrap; 
-            gap:15px; 
-            align-items:center; 
-            margin:15px 0;
-            background:white;
-            padding:15px;
-            border-radius:10px;
-        }
-        .pattern-controls label {
-            display:flex;
-            align-items:center;
-            gap:5px;
-            font-weight:bold;
-        }
-        .pattern-controls input[type="time"] { 
-            padding:10px; 
-            border:2px solid #ddd; 
-            border-radius:8px;
-            font-size:14px;
-        }
-        .pattern-controls input[type="time"]:focus { border-color:#2196F3; }
-        .pattern-controls input[type="checkbox"] {
-            width:20px;
-            height:20px;
-            cursor:pointer;
-            margin-right:5px;
-        }
-        .pattern-status { 
-            margin-top:10px; 
-            padding:15px; 
-            border-radius:8px; 
-            font-weight:bold;
-            font-size:16px;
-            display:flex;
-            align-items:center;
-            gap:10px;
-        }
-        .pattern-active { 
-            background:rgba(76,175,80,0.1); 
-            color:#4CAF50;
-            border-left:5px solid #4CAF50;
-        }
-        .pattern-inactive { 
-            background:rgba(244,67,54,0.1); 
-            color:#f44336;
-            border-left:5px solid #f44336;
-        }
-        
-        .logs-section { 
-            background:white; 
-            border-radius:20px; 
-            padding:20px; 
-            max-height:400px; 
-            overflow-y:auto; 
-        }
-        .logs-header {
-            display:flex;
-            justify-content:space-between;
-            align-items:center;
-            margin-bottom:15px;
-            position:sticky;
-            top:0;
-            background:white;
-            padding:10px 0;
-        }
-        .log-entry { 
-            padding:10px; 
-            border-bottom:1px solid #eee; 
-            display:grid; 
-            grid-template-columns:auto 1fr auto auto; 
-            gap:10px; 
-            font-size:13px; 
-            transition:background 0.3s;
-        }
-        .log-entry:hover { background:#f5f5f5; }
-        .log-time { color:#666; }
-        .log-channel { font-weight:bold; }
-        .log-state { 
-            padding:3px 8px; 
-            border-radius:12px; 
-            font-size:11px; 
-            font-weight:bold;
-        }
-        .log-on { background:#4CAF50; color:white; }
-        .log-off { background:#f44336; color:white; }
-        .log-source { color:#999; font-style:italic; }
-        
-        .loading { 
-            display:none; 
-            position:fixed; 
-            top:0; 
-            left:0; 
-            right:0; 
-            bottom:0; 
-            background:rgba(0,0,0,0.5); 
-            justify-content:center; 
-            align-items:center; 
-            z-index:1000; 
-        }
-        .loading.active { display:flex; }
-        .spinner { 
-            width:50px; 
-            height:50px; 
-            border:5px solid #f3f3f3; 
-            border-top:5px solid #3498db; 
-            border-radius:50%; 
-            animation:spin 1s linear infinite; 
-        }
-        @keyframes spin { 0% { transform:rotate(0deg); } 100% { transform:rotate(360deg); } }
-        
-        .notification { 
-            position:fixed; 
-            top:20px; 
-            right:20px; 
-            padding:15px 20px; 
-            background:white; 
-            border-radius:10px; 
-            box-shadow:0 5px 15px rgba(0,0,0,0.2); 
-            display:none; 
-            align-items:center; 
-            gap:10px; 
-            z-index:1001; 
-            animation:slideIn 0.3s; 
-        }
-        .notification.show { display:flex; }
-        .notification.success { border-left:5px solid #4CAF50; }
-        .notification.error { border-left:5px solid #f44336; }
-        .notification.warning { border-left:5px solid #FF9800; }
-        .notification.info { border-left:5px solid #2196F3; }
-        @keyframes slideIn { 
-            from { transform:translateX(100%); opacity:0; } 
-            to { transform:translateX(0); opacity:1; } 
-        }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="header">
-            <div class="logo">
-                <h1>ESP32 SCADA MASTER</h1>
-                <p>Pattern Mode 07:00 - 18:30 | Flip-Flop & Rotating</p>
-            </div>
-            <div style="display:flex; gap:10px; align-items:center;">
-                <div class="connection-status connected" id="connectionStatus">
-                    <span class="status-dot"></span> Connected
-                </div>
-                <div class="datetime">
-                    <div class="date" id="currentDate">--/--/----</div>
-                    <div class="time" id="currentTime">--:--:--</div>
-                </div>
-            </div>
-        </div>
-
-        <div class="stats-grid">
-            <div class="stat-card">
-                <div class="stat-icon online"><i class="fas fa-plug"></i></div>
-                <div class="stat-info">
-                    <h3>Relay ON</h3>
-                    <div class="value" id="statsOn">0/5</div>
-                </div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-icon total"><i class="fas fa-chart-line"></i></div>
-                <div class="stat-info">
-                    <h3>Total Runtime</h3>
-                    <div class="value" id="totalRuntime">00:00:00</div>
-                </div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-icon timer"><i class="fas fa-clock"></i></div>
-                <div class="stat-info">
-                    <h3>Schedule Active</h3>
-                    <div class="value" id="schedActive">0</div>
-                </div>
-            </div>
-            <div class="stat-card">
-                <div class="stat-icon heap"><i class="fas fa-memory"></i></div>
-                <div class="stat-info">
-                    <h3>Free Heap</h3>
-                    <div class="value" id="freeHeap">0 KB</div>
-                </div>
-            </div>
-        </div>
-
-        <div class="relay-grid" id="relayGrid"></div>
-
-        <div class="control-panel">
-            <div class="panel-title">
-                <i class="fas fa-tools"></i> System Controls
-            </div>
-            <div class="button-group">
-                <button class="action-btn btn-primary" onclick="syncTime()">
-                    <i class="fas fa-sync"></i> Sync Time
-                </button>
-                <button class="action-btn btn-success" onclick="backupConfig()">
-                    <i class="fas fa-download"></i> Backup
-                </button>
-                <label class="action-btn btn-info">
-                    <i class="fas fa-upload"></i> Restore
-                    <input type="file" id="restoreFile" style="display:none;" onchange="restoreConfig()">
-                </label>
-                <button class="action-btn btn-success" onclick="exportLogs()">
-                    <i class="fas fa-file-csv"></i> Export Logs
-                </button>
-                <button class="action-btn btn-warning" onclick="clearLogs()">
-                    <i class="fas fa-trash"></i> Clear Logs
-                </button>
-                <button class="action-btn btn-primary" onclick="resetRuntime()">
-                    <i class="fas fa-hourglass"></i> Reset Runtime
-                </button>
-                <button class="action-btn btn-danger" onclick="factoryReset()">
-                    <i class="fas fa-redo"></i> Factory Reset
-                </button>
-            </div>
-
-            <div class="pattern-panel">
-                <h4><i class="fas fa-repeat"></i> Pattern Mode (07:00 - 18:30)</h4>
-                <div class="pattern-controls">
-                    <div style="display:flex; gap:15px; flex-wrap:wrap;">
-                        <label>
-                            <i class="fas fa-play" style="color:#4CAF50;"></i> Start:
-                            <input type="time" id="patternStart" value="07:00">
-                        </label>
-                        <label>
-                            <i class="fas fa-stop" style="color:#f44336;"></i> Stop:
-                            <input type="time" id="patternStop" value="18:30">
-                        </label>
-                    </div>
-                    <div style="display:flex; gap:15px; align-items:center;">
-                        <label style="display:flex; align-items:center; gap:5px;">
-                            <input type="checkbox" id="patternEnable"> 
-                            <strong>Enable Pattern</strong>
-                        </label>
-                        <button class="action-btn btn-primary" onclick="savePattern()">
-                            <i class="fas fa-save"></i> SAVE PATTERN
-                        </button>
-                    </div>
-                </div>
-                <div class="pattern-status" id="patternStatus">
-                    <i class="fas fa-info-circle"></i>
-                    Status: <span id="patternActive">Inactive</span>
-                </div>
-                <div style="margin-top:10px; font-size:12px; color:#666; background:#e3f2fd; padding:8px; border-radius:5px;">
-                    <i class="fas fa-info-circle"></i> 
-                    Relay 1 & 2: Flip-flop 45 menit | Relay 3,4,5: Rotating 20 menit
-                </div>
-            </div>
-        </div>
-
-        <div class="logs-section">
-            <div class="logs-header">
-                <h3><i class="fas fa-history"></i> Activity Logs</h3>
-                <span id="logCount">(0)</span>
-            </div>
-            <div id="logContainer"></div>
-        </div>
-    </div>
-
-    <div class="loading" id="loading">
-        <div class="spinner"></div>
-    </div>
-
-    <div class="notification" id="notification">
-        <i class="fas fa-info-circle"></i>
-        <span id="notificationMessage"></span>
-    </div>
-
-    <script src="https://kit.fontawesome.com/a076d05399.js" crossorigin="anonymous"></script>
+    bool isAdmin = authenticateAdmin(request);
+    bool isOperatorUser = !isAdmin && authenticateOperator(request);
     
-    <script>
-        // ==================== GLOBAL VARIABLES ====================
-        let socket;
-        let logs = [];
-        let isEditing = false;
-        let lastUpdate = 0;
-        let updateInterval = 3000;
-
-        // ==================== WEBSOCKET ====================
-        function connectWebSocket() {
-            socket = new WebSocket('ws://' + window.location.host + '/ws');
-            
-            socket.onopen = function() { 
-                console.log('WebSocket connected'); 
-                updateConnectionStatus(true);
-            };
-            
-            socket.onmessage = function(event) {
-                try {
-                    const data = JSON.parse(event.data);
-                    let now = Date.now();
-                    if (!isEditing && (now - lastUpdate > updateInterval)) {
-                        updateUI(data);
-                        lastUpdate = now;
-                    }
-                } catch(e) { 
-                    console.error('Error parsing message:', e); 
-                }
-            };
-            
-            socket.onclose = function() { 
-                updateConnectionStatus(false);
-                setTimeout(connectWebSocket, 5000); 
-            };
-            
-            socket.onerror = function(error) {
-                console.error('WebSocket error:', error);
-                updateConnectionStatus(false);
-            };
-        }
-        
-        // ==================== UI UPDATE ====================
-        function updateConnectionStatus(connected) {
-            let status = document.getElementById('connectionStatus');
-            if(connected) {
-                status.className = 'connection-status connected';
-                status.innerHTML = '<span class="status-dot"></span> Connected';
-            } else {
-                status.className = 'connection-status disconnected';
-                status.innerHTML = '<span class="status-dot"></span> Disconnected';
-            }
-        }
-
-        function updateUI(data) {
-            document.getElementById('currentDate').innerText = data.date || '--/--/----';
-            document.getElementById('currentTime').innerText = data.time || '--:--:--';
-            document.getElementById('statsOn').innerText = (data.statsOn || 0) + '/5';
-            
-            if (data.runtime) {
-                let total = data.runtime.reduce((a,b) => a + b, 0);
-                let h = Math.floor(total/3600);
-                let m = Math.floor((total%3600)/60);
-                let s = total%60;
-                document.getElementById('totalRuntime').innerText = 
-                    `${h.toString().padStart(2,'0')}:${m.toString().padStart(2,'0')}:${s.toString().padStart(2,'0')}`;
-            }
-            
-            document.getElementById('schedActive').innerText = data.statsSchedActive || 0;
-            
-            if (data.freeHeap) {
-                document.getElementById('freeHeap').innerText = Math.round(data.freeHeap/1024) + ' KB';
-            }
-
-            // Update pattern status only
-            let patternActiveSpan = document.getElementById('patternActive');
-            let patternStatus = document.getElementById('patternStatus');
-            if (data.patternActive) {
-                patternActiveSpan.innerText = 'ACTIVE';
-                patternStatus.className = 'pattern-status pattern-active';
-            } else {
-                patternActiveSpan.innerText = 'Inactive';
-                patternStatus.className = 'pattern-status pattern-inactive';
-            }
-
-            renderRelayCards(data);
-        }
-
-        function renderRelayCards(data) {
-            let html = '';
-            for(let i=0; i<5; i++) {
-                let state = data.relay ? data.relay[i] : false;
-                let rt = data.runtime ? data.runtime[i] : 0;
-                let sched = data.schedule ? data.schedule[i] : {};
-                let name = data.names ? data.names[i] : 'Relay ' + (i+1);
-                
-                let rh = Math.floor(rt/3600);
-                let rm = Math.floor((rt%3600)/60);
-                let rs = rt%60;
-                let runtimeStr = `${rh}h ${rm}m ${rs}s`;
-                
-                let onTimeStr = `${(sched.onH||0).toString().padStart(2,'0')}:${(sched.onM||0).toString().padStart(2,'0')}`;
-                let offTimeStr = `${(sched.offH||0).toString().padStart(2,'0')}:${(sched.offM||0).toString().padStart(2,'0')}`;
-                
-                html += `
-                    <div class="relay-card ${state ? 'active' : 'inactive'}" id="relay-${i}">
-                        <div class="relay-header">
-                            <span class="relay-name">${name}</span>
-                            <span class="relay-badge ${state ? 'badge-on' : 'badge-off'}">${state ? 'ON' : 'OFF'}</span>
-                        </div>
-                        <div class="relay-status ${state ? 'status-on' : 'status-off'}">${state ? 'RUNNING' : 'STOPPED'}</div>
-                        <div class="relay-runtime"><i class="fas fa-hourglass-half"></i> Runtime: ${runtimeStr}</div>
-                        <div class="relay-controls">
-                            <button class="btn-on" onclick="controlRelay(${i},1)" ${state ? 'disabled' : ''}><i class="fas fa-power-off"></i> ON</button>
-                            <button class="btn-off" onclick="controlRelay(${i},0)" ${!state ? 'disabled' : ''}><i class="fas fa-power-off"></i> OFF</button>
-                        </div>
-                        
-                        <div class="schedule-section">
-                            <div class="schedule-title">
-                                <i class="fas fa-clock"></i> Jadwal Timer Relay ${i+1}
-                            </div>
-                            
-                            <div class="time-input-group">
-                                <label class="time-label"><i class="fas fa-play" style="color:#4CAF50;"></i> Waktu ON:</label>
-                                <input type="time" class="time-input" id="on${i}" value="${onTimeStr}" 
-                                       onfocus="setEditing(true)" onblur="setEditing(false)">
-                            </div>
-                            
-                            <div class="time-input-group">
-                                <label class="time-label"><i class="fas fa-stop" style="color:#f44336;"></i> Waktu OFF:</label>
-                                <input type="time" class="time-input" id="off${i}" value="${offTimeStr}"
-                                       onfocus="setEditing(true)" onblur="setEditing(false)">
-                            </div>
-                            
-                            <div class="schedule-toggle">
-                                <input type="checkbox" id="en${i}" ${sched.en ? 'checked' : ''} 
-                                       onchange="setEditing(true); setTimeout(() => setEditing(false), 2000)">
-                                <label for="en${i}">Aktifkan Jadwal</label>
-                                <span class="schedule-status ${sched.en ? 'status-enabled' : 'status-disabled'}">
-                                    ${sched.en ? 'AKTIF' : 'NONAKTIF'}
-                                </span>
-                            </div>
-                            
-                            <div class="schedule-preview" id="preview${i}">
-                                <i class="fas fa-info-circle"></i> 
-                                ON: ${onTimeStr} | OFF: ${offTimeStr}
-                                ${sched.en ? '✓ Jadwal aktif' : '✗ Jadwal nonaktif'}
-                            </div>
-                            
-                            <button class="btn-save-schedule" onclick="saveSchedule(${i})">
-                                <i class="fas fa-save"></i> SIMPAN JADWAL
-                            </button>
-                        </div>
-                    </div>
-                `;
-            }
-            document.getElementById('relayGrid').innerHTML = html;
-        }
-
-        function setEditing(editing) {
-            isEditing = editing;
-        }
-
-        async function controlRelay(ch, state) {
-            if(!confirm(`Yakin ingin ${state ? 'MENGHIDUPKAN' : 'MEMATIKAN'} Relay ${ch+1}?`)) return;
-            
-            try {
-                document.getElementById('loading').classList.add('active');
-                let res = await fetch('/api/relay/control', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: `channel=${ch}&state=${state}`
-                });
-                let data = await res.json();
-                if(data.success) {
-                    showNotification('Relay ' + (ch+1) + ' ' + (state?'ON':'OFF'), 'success');
-                } else {
-                    showNotification('Error: ' + (data.error || 'Unknown error'), 'error');
-                }
-            } catch(e) { 
-                showNotification('Error: ' + e, 'error'); 
-            } finally {
-                document.getElementById('loading').classList.remove('active');
-            }
-        }
-
-        async function saveSchedule(ch) {
-            let onTime = document.getElementById('on'+ch).value;
-            let offTime = document.getElementById('off'+ch).value;
-            let enabled = document.getElementById('en'+ch).checked ? 1 : 0;
-            
-            if(!onTime || !offTime) {
-                showNotification('Harap isi waktu ON dan OFF', 'warning');
-                return;
-            }
-            
-            let onParts = onTime.split(':');
-            let offParts = offTime.split(':');
-            
-            let onH = parseInt(onParts[0]);
-            let onM = parseInt(onParts[1]);
-            let offH = parseInt(offParts[0]);
-            let offM = parseInt(offParts[1]);
-            
-            if(onH < 0 || onH > 23 || onM < 0 || onM > 59 || offH < 0 || offH > 23 || offM < 0 || offM > 59) {
-                showNotification('Waktu tidak valid', 'error');
-                return;
-            }
-            
-            try {
-                document.getElementById('loading').classList.add('active');
-                let res = await fetch('/api/schedule/set', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: `channel=${ch}&onH=${onH}&onM=${onM}&offH=${offH}&offM=${offM}&enabled=${enabled}`
-                });
-                let data = await res.json();
-                if(data.success) {
-                    showNotification('Jadwal Relay ' + (ch+1) + ' tersimpan', 'success');
-                    let preview = document.getElementById('preview'+ch);
-                    if(preview) {
-                        let status = enabled ? '✓ Jadwal aktif' : '✗ Jadwal nonaktif';
-                        preview.innerHTML = `<i class="fas fa-info-circle"></i> ON: ${onTime} | OFF: ${offTime} ${status}`;
-                    }
-                } else {
-                    showNotification('Error: ' + (data.error || 'Unknown error'), 'error');
-                }
-            } catch(e) { 
-                showNotification('Error: ' + e, 'error'); 
-            } finally {
-                document.getElementById('loading').classList.remove('active');
-            }
-        }
-
-        async function savePattern() {
-            let start = document.getElementById('patternStart').value;
-            let stop = document.getElementById('patternStop').value;
-            let enabled = document.getElementById('patternEnable').checked ? 1 : 0;
-            
-            if(!start || !stop) {
-                showNotification('Harap isi waktu start dan stop', 'warning');
-                return;
-            }
-            
-            let startParts = start.split(':');
-            let stopParts = stop.split(':');
-            
-            let startH = parseInt(startParts[0]);
-            let startM = parseInt(startParts[1]);
-            let stopH = parseInt(stopParts[0]);
-            let stopM = parseInt(stopParts[1]);
-            
-            if(startH < 0 || startH > 23 || startM < 0 || startM > 59 || 
-               stopH < 0 || stopH > 23 || stopM < 0 || stopM > 59) {
-                showNotification('Waktu tidak valid', 'error');
-                return;
-            }
-            
-            try {
-                document.getElementById('loading').classList.add('active');
-                let res = await fetch('/api/pattern/set', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: `startH=${startH}&startM=${startM}&stopH=${stopH}&stopM=${stopM}&enabled=${enabled}`
-                });
-                let data = await res.json();
-                
-                if(data.success) {
-                    showNotification('Pattern saved successfully', 'success');
-                } else {
-                    showNotification('Error: ' + (data.error || 'Unknown error'), 'error');
-                }
-            } catch(e) { 
-                showNotification('Error: ' + e, 'error'); 
-            } finally {
-                document.getElementById('loading').classList.remove('active');
-            }
-        }
-
-        async function syncTime() {
-            let d = new Date();
-            try {
-                document.getElementById('loading').classList.add('active');
-                let res = await fetch('/api/time/sync', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: `year=${d.getFullYear()}&month=${d.getMonth()+1}&day=${d.getDate()}&hour=${d.getHours()}&minute=${d.getMinutes()}&second=${d.getSeconds()}`
-                });
-                let data = await res.json();
-                if(data.success) {
-                    showNotification('Time synced', 'success');
-                } else {
-                    showNotification('Error: ' + (data.error || 'Unknown error'), 'error');
-                }
-            } catch(e) { 
-                showNotification('Error: ' + e, 'error'); 
-            } finally {
-                document.getElementById('loading').classList.remove('active');
-            }
-        }
-
-        function backupConfig() { 
-            window.open('/api/backup', '_blank');
-            showNotification('Downloading backup...', 'info');
-        }
-
-        function exportLogs() { 
-            window.open('/api/logs/export', '_blank');
-            showNotification('Downloading logs...', 'info');
-        }
-
-        async function restoreConfig() {
-            let file = document.getElementById('restoreFile').files[0];
-            if(!file) {
-                showNotification('Pilih file terlebih dahulu', 'warning');
-                return;
-            }
-            
-            let reader = new FileReader();
-            reader.onload = async function(e) {
-                try {
-                    document.getElementById('loading').classList.add('active');
-                    let res = await fetch('/api/restore', {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        body: e.target.result
-                    });
-                    let data = await res.json();
-                    if(data.success) {
-                        showNotification('Restore successful', 'success');
-                    } else {
-                        showNotification('Error: ' + (data.error || 'Unknown error'), 'error');
-                    }
-                } catch(e) { 
-                    showNotification('Error: ' + e, 'error'); 
-                } finally {
-                    document.getElementById('loading').classList.remove('active');
-                    document.getElementById('restoreFile').value = '';
-                }
-            };
-            reader.readAsText(file);
-        }
-
-        async function clearLogs() {
-            if(!confirm('Yakin ingin menghapus semua logs?')) return;
-            
-            try {
-                document.getElementById('loading').classList.add('active');
-                let res = await fetch('/api/logs/clear', {method:'POST'});
-                let data = await res.json();
-                if(data.success) {
-                    showNotification('Logs cleared', 'success');
-                    loadLogs();
-                } else {
-                    showNotification('Error: ' + (data.error || 'Unknown error'), 'error');
-                }
-            } catch(e) { 
-                showNotification('Error: ' + e, 'error'); 
-            } finally {
-                document.getElementById('loading').classList.remove('active');
-            }
-        }
-
-        async function resetRuntime() {
-            if(!confirm('Yakin ingin mereset semua counter runtime?')) return;
-            
-            try {
-                document.getElementById('loading').classList.add('active');
-                let res = await fetch('/api/runtime/reset', {method:'POST'});
-                let data = await res.json();
-                if(data.success) {
-                    showNotification('Runtime reset', 'success');
-                } else {
-                    showNotification('Error: ' + (data.error || 'Unknown error'), 'error');
-                }
-            } catch(e) { 
-                showNotification('Error: ' + e, 'error'); 
-            } finally {
-                document.getElementById('loading').classList.remove('active');
-            }
-        }
-
-        async function factoryReset() {
-            if(!confirm('⚠️ PERINGATAN! Semua data akan terhapus!\n\nLanjutkan?')) return;
-            if(!confirm('Ketik "RESET" untuk konfirmasi final:')) return;
-            
-            try {
-                document.getElementById('loading').classList.add('active');
-                let res = await fetch('/api/factory-reset', {method:'POST'});
-                let data = await res.json();
-                if(data.success) {
-                    showNotification('Resetting...', 'warning');
-                    setTimeout(() => window.location.reload(), 2000);
-                } else {
-                    showNotification('Error: ' + (data.error || 'Unknown error'), 'error');
-                    document.getElementById('loading').classList.remove('active');
-                }
-            } catch(e) { 
-                showNotification('Error: ' + e, 'error'); 
-                document.getElementById('loading').classList.remove('active');
-            }
-        }
-
-        function showNotification(msg, type = 'info') {
-            let notif = document.getElementById('notification');
-            document.getElementById('notificationMessage').innerText = msg;
-            notif.className = 'notification show ' + type;
-            setTimeout(() => notif.classList.remove('show'), 3000);
-        }
-
-        async function loadLogs() {
-            try {
-                let res = await fetch('/api/logs?limit=100');
-                let data = await res.json();
-                if(data.logs) {
-                    logs = data.logs;
-                    let html = '';
-                    logs.slice().reverse().forEach(log => {
-                        html += `<div class="log-entry">
-                            <span class="log-time">${log.time || '--'}</span>
-                            <span class="log-channel">Relay ${log.channel || 0}</span>
-                            <span class="log-state ${log.state === 'ON' ? 'log-on' : 'log-off'}">${log.state || 'OFF'}</span>
-                            <span class="log-source">${log.source || 'unknown'}</span>
-                        </div>`;
-                    });
-                    document.getElementById('logContainer').innerHTML = html;
-                    document.getElementById('logCount').innerText = '(' + logs.length + ')';
-                }
-            } catch(e) { 
-                console.error('Error loading logs:', e); 
-            }
-        }
-
-        connectWebSocket();
-        loadLogs();
-        setInterval(loadLogs, 30000);
-        
-        document.getElementById('patternStart').addEventListener('focus', () => setEditing(true));
-        document.getElementById('patternStart').addEventListener('blur', () => setTimeout(() => setEditing(false), 2000));
-        document.getElementById('patternStop').addEventListener('focus', () => setEditing(true));
-        document.getElementById('patternStop').addEventListener('blur', () => setTimeout(() => setEditing(false), 2000));
-        document.getElementById('patternEnable').addEventListener('change', () => {
-            setEditing(true);
-            setTimeout(() => setEditing(false), 3000);
-        });
-    </script>
-</body>
-</html>
-)rawliteral";
-
+    String html;
+    html.reserve(35000);
+    
+    html += "<!DOCTYPE html>\n";
+    html += "<html lang=\"id\">\n";
+    html += "<head>\n";
+    html += "<meta charset=\"UTF-8\">\n";
+    html += "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n";
+    html += "<title>ESP32 SCADA MASTER</title>\n";
+    html += "<style>\n";
+    html += "*{margin:0;padding:0;box-sizing:border-box;font-family:'Segoe UI',sans-serif;}\n";
+    html += "body{background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);min-height:100vh;padding:20px;}\n";
+    html += ".container{max-width:1400px;margin:0 auto;}\n";
+    html += ".header{background:white;border-radius:20px;padding:20px;margin-bottom:20px;box-shadow:0 10px 30px rgba(0,0,0,0.2);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:15px;}\n";
+    html += ".logo h1{color:#333;font-size:24px;}\n";
+    html += ".logo p{color:#666;font-size:14px;}\n";
+    html += ".user-badge{padding:8px 15px;border-radius:25px;font-size:14px;font-weight:bold;display:flex;align-items:center;gap:8px;}\n";
+    html += ".user-badge.admin{background:#4CAF50;color:white;}\n";
+    html += ".user-badge.operator{background:#FF9800;color:white;}\n";
+    html += ".connection-status{padding:8px 15px;border-radius:25px;font-size:14px;font-weight:bold;display:flex;align-items:center;gap:8px;}\n";
+    html += ".connection-status.connected{background:#4CAF50;color:white;}\n";
+    html += ".connection-status.disconnected{background:#f44336;color:white;}\n";
+    html += ".status-dot{width:10px;height:10px;border-radius:50%;background:white;animation:pulse 2s infinite;}\n";
+    html += "@keyframes pulse{0%{opacity:1;}50%{opacity:0.5;}}\n";
+    html += ".datetime{background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);color:white;padding:15px 25px;border-radius:15px;text-align:center;}\n";
+    html += ".datetime .date{font-size:16px;opacity:0.9;}\n";
+    html += ".datetime .time{font-size:28px;font-weight:bold;margin-top:5px;}\n";
+    html += ".stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:20px;margin-bottom:20px;}\n";
+    html += ".stat-card{background:white;border-radius:15px;padding:20px;box-shadow:0 5px 15px rgba(0,0,0,0.1);display:flex;align-items:center;gap:15px;transition:transform 0.3s;}\n";
+    html += ".stat-card:hover{transform:translateY(-5px);}\n";
+    html += ".stat-icon{width:50px;height:50px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:24px;}\n";
+    html += ".stat-icon.online{background:#4CAF50;color:white;}\n";
+    html += ".stat-icon.total{background:#2196F3;color:white;}\n";
+    html += ".stat-icon.timer{background:#FF9800;color:white;}\n";
+    html += ".stat-icon.heap{background:#9C27B0;color:white;}\n";
+    html += ".stat-info h3{color:#666;font-size:14px;font-weight:normal;}\n";
+    html += ".stat-info .value{color:#333;font-size:24px;font-weight:bold;}\n";
+    html += ".relay-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(350px,1fr));gap:20px;margin-bottom:20px;}\n";
+    html += ".relay-card{background:white;border-radius:20px;padding:20px;box-shadow:0 10px 30px rgba(0,0,0,0.15);border-left:5px solid #ddd;transition:all 0.3s;}\n";
+    html += ".relay-card:hover{transform:translateY(-5px);box-shadow:0 15px 40px rgba(0,0,0,0.2);}\n";
+    html += ".relay-card.active{border-left-color:#4CAF50;}\n";
+    html += ".relay-card.inactive{border-left-color:#f44336;}\n";
+    html += ".relay-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;}\n";
+    html += ".relay-name{font-size:18px;font-weight:bold;color:#333;}\n";
+    html += ".relay-badge{padding:5px 10px;border-radius:20px;font-size:12px;font-weight:bold;}\n";
+    html += ".badge-on{background:#4CAF50;color:white;}\n";
+    html += ".badge-off{background:#f44336;color:white;}\n";
+    html += ".relay-status{font-size:32px;font-weight:bold;text-align:center;padding:15px;border-radius:15px;margin-bottom:15px;}\n";
+    html += ".status-on{background:rgba(76,175,80,0.1);color:#4CAF50;}\n";
+    html += ".status-off{background:rgba(244,67,54,0.1);color:#f44336;}\n";
+    html += ".relay-runtime{text-align:center;color:#666;margin-bottom:15px;font-size:14px;}\n";
+    html += ".relay-controls{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:15px;}\n";
+    html += ".btn-on,.btn-off{padding:12px;border:none;border-radius:10px;font-size:14px;font-weight:bold;cursor:pointer;transition:opacity 0.3s;}\n";
+    html += ".btn-on{background:#4CAF50;color:white;}\n";
+    html += ".btn-off{background:#f44336;color:white;}\n";
+    html += ".btn-on:disabled,.btn-off:disabled{opacity:0.5;cursor:not-allowed;}\n";
+    html += ".schedule-section{background:#f8f9fa;border-radius:15px;padding:15px;margin-top:15px;border:1px solid #e0e0e0;}\n";
+    html += ".schedule-title{font-size:16px;font-weight:bold;margin-bottom:15px;color:#333;display:flex;align-items:center;gap:8px;}\n";
+    html += ".schedule-title i{color:#2196F3;}\n";
+    html += ".time-input-group{background:white;border-radius:10px;padding:12px;margin-bottom:12px;border:1px solid #ddd;}\n";
+    html += ".time-label{font-size:13px;color:#666;margin-bottom:5px;display:block;}\n";
+    html += ".time-input{width:100%;padding:10px;border:2px solid #e0e0e0;border-radius:8px;font-size:16px;font-weight:bold;color:#333;transition:border 0.3s;}\n";
+    html += ".time-input:focus{border-color:#2196F3;outline:none;}\n";
+    html += ".schedule-toggle{display:flex;align-items:center;gap:10px;margin:15px 0;padding:10px;background:white;border-radius:8px;border:1px solid #e0e0e0;}\n";
+    html += ".schedule-toggle input[type=\"checkbox\"]{width:20px;height:20px;cursor:pointer;}\n";
+    html += ".schedule-toggle input[type=\"checkbox\"]:disabled{cursor:not-allowed;opacity:0.5;}\n";
+    html += ".schedule-toggle label{font-weight:bold;color:#333;cursor:pointer;flex:1;}\n";
+    html += ".schedule-toggle label.disabled{cursor:not-allowed;opacity:0.5;}\n";
+    html += ".schedule-status{font-size:12px;padding:3px 8px;border-radius:12px;}\n";
+    html += ".status-enabled{background:#4CAF50;color:white;}\n";
+    html += ".status-disabled{background:#999;color:white;}\n";
+    html += ".btn-save-schedule{width:100%;padding:12px;background:#2196F3;color:white;border:none;border-radius:8px;font-weight:bold;font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;transition:background 0.3s;}\n";
+    html += ".btn-save-schedule:hover{background:#1976D2;}\n";
+    html += ".btn-save-schedule:disabled{background:#ccc;cursor:not-allowed;}\n";
+    html += ".schedule-preview{margin-top:10px;font-size:13px;color:#666;text-align:center;padding:8px;background:#e3f2fd;border-radius:5px;}\n";
+    html += ".control-panel{background:white;border-radius:20px;padding:20px;margin-bottom:20px;box-shadow:0 10px 30px rgba(0,0,0,0.15);}\n";
+    html += ".panel-title{font-size:18px;font-weight:bold;margin-bottom:20px;display:flex;align-items:center;gap:10px;}\n";
+    html += ".button-group{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:20px;}\n";
+    html += ".action-btn{padding:12px 20px;border:none;border-radius:10px;font-size:14px;font-weight:bold;cursor:pointer;display:inline-flex;align-items:center;gap:8px;transition:all 0.3s;}\n";
+    html += ".action-btn:hover:not(:disabled){transform:translateY(-2px);box-shadow:0 5px 15px rgba(0,0,0,0.2);}\n";
+    html += ".action-btn:disabled{opacity:0.5;cursor:not-allowed;}\n";
+    html += ".btn-primary{background:#2196F3;color:white;}\n";
+    html += ".btn-success{background:#4CAF50;color:white;}\n";
+    html += ".btn-warning{background:#FF9800;color:white;}\n";
+    html += ".btn-danger{background:#f44336;color:white;}\n";
+    html += ".btn-info{background:#00BCD4;color:white;}\n";
+    html += ".pattern-panel{background:#f5f5f5;border-radius:15px;padding:15px;margin-top:15px;border:2px solid #2196F3;}\n";
+    html += ".pattern-panel h4{margin-bottom:10px;color:#333;display:flex;align-items:center;gap:8px;}\n";
+    html += ".pattern-panel h4 i{color:#2196F3;}\n";
+    html += ".pattern-controls{display:flex;flex-wrap:wrap;gap:15px;align-items:center;margin:15px 0;background:white;padding:15px;border-radius:10px;}\n";
+    html += ".pattern-controls label{display:flex;align-items:center;gap:5px;font-weight:bold;}\n";
+    html += ".pattern-controls input[type=\"time\"]{padding:10px;border:2px solid #ddd;border-radius:8px;font-size:14px;}\n";
+    html += ".pattern-controls input[type=\"time\"]:focus{border-color:#2196F3;}\n";
+    html += ".pattern-controls input[type=\"checkbox\"]{width:20px;height:20px;cursor:pointer;margin-right:5px;}\n";
+    html += ".pattern-controls input[type=\"checkbox\"]:disabled{cursor:not-allowed;opacity:0.5;}\n";
+    html += ".pattern-status{margin-top:10px;padding:15px;border-radius:8px;font-weight:bold;font-size:16px;display:flex;align-items:center;gap:10px;}\n";
+    html += ".pattern-active{background:rgba(76,175,80,0.1);color:#4CAF50;border-left:5px solid #4CAF50;}\n";
+    html += ".pattern-inactive{background:rgba(244,67,54,0.1);color:#f44336;border-left:5px solid #f44336;}\n";
+    html += ".logs-section{background:white;border-radius:20px;padding:20px;max-height:400px;overflow-y:auto;}\n";
+    html += ".logs-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;position:sticky;top:0;background:white;padding:10px 0;}\n";
+    html += ".log-entry{padding:10px;border-bottom:1px solid #eee;display:grid;grid-template-columns:auto 1fr auto auto;gap:10px;font-size:13px;transition:background 0.3s;}\n";
+    html += ".log-entry:hover{background:#f5f5f5;}\n";
+    html += ".log-time{color:#666;}\n";
+    html += ".log-channel{font-weight:bold;}\n";
+    html += ".log-state{padding:3px 8px;border-radius:12px;font-size:11px;font-weight:bold;}\n";
+    html += ".log-on{background:#4CAF50;color:white;}\n";
+    html += ".log-off{background:#f44336;color:white;}\n";
+    html += ".log-source{color:#999;font-style:italic;}\n";
+    html += ".loading{display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);justify-content:center;align-items:center;z-index:1000;}\n";
+    html += ".loading.active{display:flex;}\n";
+    html += ".spinner{width:50px;height:50px;border:5px solid #f3f3f3;border-top:5px solid #3498db;border-radius:50%;animation:spin 1s linear infinite;}\n";
+    html += "@keyframes spin{0%{transform:rotate(0deg);}100%{transform:rotate(360deg);}}\n";
+    html += ".notification{position:fixed;top:20px;right:20px;padding:15px 20px;background:white;border-radius:10px;box-shadow:0 5px 15px rgba(0,0,0,0.2);display:none;align-items:center;gap:10px;z-index:1001;animation:slideIn 0.3s;}\n";
+    html += ".notification.show{display:flex;}\n";
+    html += ".notification.success{border-left:5px solid #4CAF50;}\n";
+    html += ".notification.error{border-left:5px solid #f44336;}\n";
+    html += ".notification.warning{border-left:5px solid #FF9800;}\n";
+    html += ".notification.info{border-left:5px solid #2196F3;}\n";
+    html += "@keyframes slideIn{from{transform:translateX(100%);opacity:0;}to{transform:translateX(0);opacity:1;}}\n";
+    html += ".admin-only{display:var(--admin-display,block);}\n";
+    html += "</style>\n";
+    html += "</head>\n";
+    html += "<body>\n";
+    html += "<div class=\"container\">\n";
+    html += "<div class=\"header\">\n";
+    html += "<div class=\"logo\">\n";
+    html += "<h1>ESP32 SCADA MASTER</h1>\n";
+    html += "<p>Pattern Mode | Flip-Flop & Rotating</p>\n";
+    html += "</div>\n";
+    html += "<div style=\"display:flex; gap:10px; align-items:center;\">\n";
+    html += "<div class=\"user-badge ";
+    html += isAdmin ? "admin" : "operator";
+    html += "\" id=\"userBadge\">\n";
+    html += "<i class=\"fas fa-user\"></i> ";
+    html += isAdmin ? "ADMIN" : "OPERATOR";
+    html += "\n</div>\n";
+    html += "<div class=\"connection-status connected\" id=\"connectionStatus\">\n";
+    html += "<span class=\"status-dot\"></span> Connected\n";
+    html += "</div>\n";
+    html += "<div class=\"datetime\">\n";
+    html += "<div class=\"date\" id=\"currentDate\">--/--/----</div>\n";
+    html += "<div class=\"time\" id=\"currentTime\">--:--:--</div>\n";
+    html += "</div>\n";
+    html += "</div>\n";
+    html += "</div>\n";
+    html += "<div class=\"stats-grid\">\n";
+    html += "<div class=\"stat-card\"><div class=\"stat-icon online\"><i class=\"fas fa-plug\"></i></div><div class=\"stat-info\"><h3>Relay ON</h3><div class=\"value\" id=\"statsOn\">0/5</div></div></div>\n";
+    html += "<div class=\"stat-card\"><div class=\"stat-icon total\"><i class=\"fas fa-chart-line\"></i></div><div class=\"stat-info\"><h3>Total Runtime</h3><div class=\"value\" id=\"totalRuntime\">00:00:00</div></div></div>\n";
+    html += "<div class=\"stat-card\"><div class=\"stat-icon timer\"><i class=\"fas fa-clock\"></i></div><div class=\"stat-info\"><h3>Schedule Active</h3><div class=\"value\" id=\"schedActive\">0</div></div></div>\n";
+    html += "<div class=\"stat-card\"><div class=\"stat-icon heap\"><i class=\"fas fa-memory\"></i></div><div class=\"stat-info\"><h3>Free Heap</h3><div class=\"value\" id=\"freeHeap\">0 KB</div></div></div>\n";
+    html += "</div>\n";
+    html += "<div class=\"relay-grid\" id=\"relayGrid\"></div>\n";
+    html += "<div class=\"control-panel\">\n";
+    html += "<div class=\"panel-title\"><i class=\"fas fa-tools\"></i> System Controls</div>\n";
+    html += "<div class=\"button-group\">\n";
+    html += "<button class=\"action-btn btn-primary\" onclick=\"syncTime()\"><i class=\"fas fa-sync\"></i> Sync Time</button>\n";
+    html += "<button class=\"action-btn btn-success admin-only\" onclick=\"backupConfig()\"><i class=\"fas fa-download\"></i> Backup</button>\n";
+    html += "<label class=\"action-btn btn-info admin-only\"><i class=\"fas fa-upload\"></i> Restore<input type=\"file\" id=\"restoreFile\" style=\"display:none;\" onchange=\"restoreConfig()\"></label>\n";
+    html += "<button class=\"action-btn btn-success\" onclick=\"exportLogs()\"><i class=\"fas fa-file-csv\"></i> Export Logs</button>\n";
+    html += "<button class=\"action-btn btn-warning admin-only\" onclick=\"clearLogs()\"><i class=\"fas fa-trash\"></i> Clear Logs</button>\n";
+    html += "<button class=\"action-btn btn-primary admin-only\" onclick=\"resetRuntime()\"><i class=\"fas fa-hourglass\"></i> Reset Runtime</button>\n";
+    html += "<button class=\"action-btn btn-danger admin-only\" onclick=\"factoryReset()\"><i class=\"fas fa-redo\"></i> Factory Reset</button>\n";
+    html += "</div>\n";
+    html += "<div class=\"pattern-panel\">\n";
+    html += "<h4><i class=\"fas fa-repeat\"></i> Pattern Mode</h4>\n";
+    html += "<div class=\"pattern-controls\">\n";
+    html += "<div style=\"display:flex; gap:15px; flex-wrap:wrap;\">\n";
+    html += "<label><i class=\"fas fa-play\" style=\"color:#4CAF50;\"></i> Start: <input type=\"time\" id=\"patternStart\" value=\"07:00\"";
+    if (!isOperatorUser) html += " readonly";
+    html += "></label>\n";
+    html += "<label><i class=\"fas fa-stop\" style=\"color:#f44336;\"></i> Stop: <input type=\"time\" id=\"patternStop\" value=\"18:30\"";
+    if (!isOperatorUser) html += " readonly";
+    html += "></label>\n";
+    html += "</div>\n";
+    html += "<div style=\"display:flex; gap:15px; align-items:center;\">\n";
+    html += "<label style=\"display:flex; align-items:center; gap:5px;\"><input type=\"checkbox\" id=\"patternEnable\"";
+    if (!isOperatorUser) html += " disabled";
+    html += "> <strong>Enable Pattern</strong></label>\n";
+    html += "<button class=\"action-btn btn-primary\" onclick=\"savePattern()\"><i class=\"fas fa-save\"></i> SAVE PATTERN</button>\n";
+    html += "</div>\n";
+    html += "</div>\n";
+    html += "<div class=\"pattern-status\" id=\"patternStatus\"><i class=\"fas fa-info-circle\"></i> Status: <span id=\"patternActive\">Inactive</span></div>\n";
+    html += "<div style=\"margin-top:10px; font-size:12px; color:#666; background:#e3f2fd; padding:8px; border-radius:5px;\">\n";
+    html += "<i class=\"fas fa-info-circle\"></i> Relay 1 & 2: Flip-flop 45 menit | Relay 3,4,5: Rotating 20 menit\n";
+    html += "</div>\n";
+    html += "</div>\n";
+    html += "</div>\n";
+    html += "<div class=\"logs-section\">\n";
+    html += "<div class=\"logs-header\"><h3><i class=\"fas fa-history\"></i> Activity Logs</h3><span id=\"logCount\">(0)</span></div>\n";
+    html += "<div id=\"logContainer\"></div>\n";
+    html += "</div>\n";
+    html += "</div>\n";
+    html += "<div class=\"loading\" id=\"loading\"><div class=\"spinner\"></div></div>\n";
+    html += "<div class=\"notification\" id=\"notification\"><i class=\"fas fa-info-circle\"></i><span id=\"notificationMessage\"></span></div>\n";
+    html += "<script src=\"https://kit.fontawesome.com/a076d05399.js\" crossorigin=\"anonymous\"></script>\n";
+    html += "<script>\n";
+    html += "let socket,logs=[],isEditing=false,lastUpdate=0,updateInterval=3000,patternCheckbox,patternStart,patternStop,isAdmin=";
+    html += isAdmin ? "true" : "false";
+    html += ";\n";
+    html += "if(!isAdmin){document.documentElement.style.setProperty('--admin-display','none');}\n";
+    html += "function connectWebSocket(){socket=new WebSocket('ws://'+location.host+'/ws');socket.onopen=function(){updateConnectionStatus(true);};socket.onmessage=function(e){try{const data=JSON.parse(e.data);if(!isEditing&&(Date.now()-lastUpdate>updateInterval)){updateUI(data);lastUpdate=Date.now();}}catch(e){console.error(e);}};socket.onclose=function(){updateConnectionStatus(false);setTimeout(connectWebSocket,5000);};socket.onerror=function(e){updateConnectionStatus(false);};}\n";
+    html += "function updateConnectionStatus(c){let s=document.getElementById('connectionStatus');if(c){s.className='connection-status connected';s.innerHTML='<span class=\"status-dot\"></span> Connected';}else{s.className='connection-status disconnected';s.innerHTML='<span class=\"status-dot\"></span> Disconnected';}}\n";
+    html += "function updateUI(d){document.getElementById('currentDate').innerText=d.date||'--/--/----';document.getElementById('currentTime').innerText=d.time||'--:--:--';document.getElementById('statsOn').innerText=(d.statsOn||0)+'/5';if(d.runtime){let t=d.runtime.reduce((a,b)=>a+b,0);let h=Math.floor(t/3600),m=Math.floor((t%3600)/60),s=t%60;document.getElementById('totalRuntime').innerText=`${h.toString().padStart(2,'0')}:${m.toString().padStart(2,'0')}:${s.toString().padStart(2,'0')}`;}document.getElementById('schedActive').innerText=d.statsSchedActive||0;if(d.freeHeap){document.getElementById('freeHeap').innerText=Math.round(d.freeHeap/1024)+' KB';}let pSpan=document.getElementById('patternActive'),pDiv=document.getElementById('patternStatus');if(d.patternActive){pSpan.innerText='ACTIVE';pDiv.className='pattern-status pattern-active';}else{pSpan.innerText='Inactive';pDiv.className='pattern-status pattern-inactive';}renderRelayCards(d);}\n";
+    html += "function renderRelayCards(d){let h='';for(let i=0;i<5;i++){let s=d.relay?d.relay[i]:false,rt=d.runtime?d.runtime[i]:0,sch=d.schedule?d.schedule[i]:{},nm=d.names?d.names[i]:'Relay '+(i+1);let rh=Math.floor(rt/3600),rm=Math.floor((rt%3600)/60),rs=rt%60,rtStr=rh+'h '+rm+'m '+rs+'s';let onT=`${(sch.onH||0).toString().padStart(2,'0')}:${(sch.onM||0).toString().padStart(2,'0')}`,offT=`${(sch.offH||0).toString().padStart(2,'0')}:${(sch.offM||0).toString().padStart(2,'0')}`;h+=`<div class=\"relay-card ${s?'active':'inactive'}\" id=\"relay-${i}\"><div class=\"relay-header\"><span class=\"relay-name\">${nm}</span><span class=\"relay-badge ${s?'badge-on':'badge-off'}\">${s?'ON':'OFF'}</span></div><div class=\"relay-status ${s?'status-on':'status-off'}\">${s?'RUNNING':'STOPPED'}</div><div class=\"relay-runtime\"><i class=\"fas fa-hourglass-half\"></i> Runtime: ${rtStr}</div><div class=\"relay-controls\"><button class=\"btn-on\" onclick=\"controlRelay(${i},1)\" ${s?'disabled':''}><i class=\"fas fa-power-off\"></i> ON</button><button class=\"btn-off\" onclick=\"controlRelay(${i},0)\" ${!s?'disabled':''}><i class=\"fas fa-power-off\"></i> OFF</button></div><div class=\"schedule-section\"><div class=\"schedule-title\"><i class=\"fas fa-clock\"></i> Jadwal Timer Relay ${i+1}</div><div class=\"time-input-group\"><label class=\"time-label\"><i class=\"fas fa-play\" style=\"color:#4CAF50;\"></i> Waktu ON:</label><input type=\"time\" class=\"time-input\" id=\"on${i}\" value=\"${onT}\" onfocus=\"setEditing(true)\" onblur=\"setEditing(false)\" ${!isAdmin?'disabled':''}></div><div class=\"time-input-group\"><label class=\"time-label\"><i class=\"fas fa-stop\" style=\"color:#f44336;\"></i> Waktu OFF:</label><input type=\"time\" class=\"time-input\" id=\"off${i}\" value=\"${offT}\" onfocus=\"setEditing(true)\" onblur=\"setEditing(false)\" ${!isAdmin?'disabled':''}></div><div class=\"schedule-toggle\"><input type=\"checkbox\" id=\"en${i}\" ${sch.en?'checked':''} onchange=\"setEditing(true);setTimeout(()=>setEditing(false),2000)\" ${!isAdmin?'disabled':''}><label for=\"en${i}\" ${!isAdmin?'class=\"disabled\"':''}>Aktifkan Jadwal</label><span class=\"schedule-status ${sch.en?'status-enabled':'status-disabled'}\">${sch.en?'AKTIF':'NONAKTIF'}</span></div><div class=\"schedule-preview\" id=\"preview${i}\"><i class=\"fas fa-info-circle\"></i> ON: ${onT} | OFF: ${offT} ${sch.en?'✓ Jadwal aktif':'✗ Jadwal nonaktif'}</div><button class=\"btn-save-schedule\" onclick=\"saveSchedule(${i})\" ${!isAdmin?'disabled':''}><i class=\"fas fa-save\"></i> SIMPAN JADWAL</button></div></div>`;}document.getElementById('relayGrid').innerHTML=h;}\n";
+    html += "function setEditing(e){isEditing=e;}\n";
+    html += "async function controlRelay(ch,state){if(!confirm(`Yakin ingin ${state?'MENGHIDUPKAN':'MEMATIKAN'} Relay ${ch+1}?`))return;try{document.getElementById('loading').classList.add('active');let res=await fetch('/api/relay/control',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:`channel=${ch}&state=${state}`});let data=await res.json();if(data.success){showNotification('Relay '+(ch+1)+' '+(state?'ON':'OFF'),'success');}else{showNotification('Error: '+(data.error||'Unknown error'),'error');}}catch(e){showNotification('Error: '+e,'error');}finally{document.getElementById('loading').classList.remove('active');}}\n";
+    html += "async function saveSchedule(ch){if(!isAdmin){showNotification('Only admin can modify schedules','warning');return;}let onT=document.getElementById('on'+ch).value,offT=document.getElementById('off'+ch).value,en=document.getElementById('en'+ch).checked?1:0;if(!onT||!offT){showNotification('Harap isi waktu ON dan OFF','warning');return;}let onP=onT.split(':'),offP=offT.split(':'),onH=parseInt(onP[0]),onM=parseInt(onP[1]),offH=parseInt(offP[0]),offM=parseInt(offP[1]);if(onH<0||onH>23||onM<0||onM>59||offH<0||offH>23||offM<0||offM>59){showNotification('Waktu tidak valid','error');return;}try{document.getElementById('loading').classList.add('active');let res=await fetch('/api/schedule/set',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:`channel=${ch}&onH=${onH}&onM=${onM}&offH=${offH}&offM=${offM}&enabled=${en}`});let data=await res.json();if(data.success){showNotification('Jadwal Relay '+(ch+1)+' tersimpan','success');let p=document.getElementById('preview'+ch);if(p){let status=en?'✓ Jadwal aktif':'✗ Jadwal nonaktif';p.innerHTML=`<i class=\"fas fa-info-circle\"></i> ON: ${onT} | OFF: ${offT} ${status}`;}}else{showNotification('Error: '+(data.error||'Unknown error'),'error');}}catch(e){showNotification('Error: '+e,'error');}finally{document.getElementById('loading').classList.remove('active');}}\n";
+    html += "async function savePattern(){let start=document.getElementById('patternStart').value,stop=document.getElementById('patternStop').value,en=document.getElementById('patternEnable').checked?1:0;if(!start||!stop){showNotification('Harap isi waktu start dan stop','warning');return;}let startP=start.split(':'),stopP=stop.split(':'),startH=parseInt(startP[0]),startM=parseInt(startP[1]),stopH=parseInt(stopP[0]),stopM=parseInt(stopP[1]);if(startH<0||startH>23||startM<0||startM>59||stopH<0||stopH>23||stopM<0||stopM>59){showNotification('Waktu tidak valid','error');return;}try{document.getElementById('loading').classList.add('active');let res=await fetch('/api/pattern/set',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:`startH=${startH}&startM=${startM}&stopH=${stopH}&stopM=${stopM}&enabled=${en}`});let data=await res.json();if(data.success){showNotification('Pattern saved successfully','success');}else{showNotification('Error: '+(data.error||'Unknown error'),'error');}}catch(e){showNotification('Error: '+e,'error');}finally{document.getElementById('loading').classList.remove('active');}}\n";
+    html += "async function syncTime(){if(!isAdmin){showNotification('Only admin can sync time','warning');return;}let d=new Date();try{document.getElementById('loading').classList.add('active');let res=await fetch('/api/time/sync',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:`year=${d.getFullYear()}&month=${d.getMonth()+1}&day=${d.getDate()}&hour=${d.getHours()}&minute=${d.getMinutes()}&second=${d.getSeconds()}`});let data=await res.json();if(data.success){showNotification('Time synced','success');}else{showNotification('Error: '+(data.error||'Unknown error'),'error');}}catch(e){showNotification('Error: '+e,'error');}finally{document.getElementById('loading').classList.remove('active');}}\n";
+    html += "function backupConfig(){if(!isAdmin){showNotification('Only admin can backup config','warning');return;}window.open('/api/backup','_blank');showNotification('Downloading backup...','info');}\n";
+    html += "function exportLogs(){window.open('/api/logs/export','_blank');showNotification('Downloading logs...','info');}\n";
+    html += "async function restoreConfig(){if(!isAdmin){showNotification('Only admin can restore config','warning');return;}let file=document.getElementById('restoreFile').files[0];if(!file){showNotification('Pilih file terlebih dahulu','warning');return;}let reader=new FileReader();reader.onload=async function(e){try{document.getElementById('loading').classList.add('active');let res=await fetch('/api/restore',{method:'POST',headers:{'Content-Type':'application/json'},body:e.target.result});let data=await res.json();if(data.success){showNotification('Restore successful','success');}else{showNotification('Error: '+(data.error||'Unknown error'),'error');}}catch(e){showNotification('Error: '+e,'error');}finally{document.getElementById('loading').classList.remove('active');document.getElementById('restoreFile').value='';}};reader.readAsText(file);}\n";
+    html += "async function clearLogs(){if(!isAdmin){showNotification('Only admin can clear logs','warning');return;}if(!confirm('Yakin ingin menghapus semua logs?'))return;try{document.getElementById('loading').classList.add('active');let res=await fetch('/api/logs/clear',{method:'POST'});let data=await res.json();if(data.success){showNotification('Logs cleared','success');loadLogs();}else{showNotification('Error: '+(data.error||'Unknown error'),'error');}}catch(e){showNotification('Error: '+e,'error');}finally{document.getElementById('loading').classList.remove('active');}}\n";
+    html += "async function resetRuntime(){if(!isAdmin){showNotification('Only admin can reset runtime','warning');return;}if(!confirm('Yakin ingin mereset semua counter runtime?'))return;try{document.getElementById('loading').classList.add('active');let res=await fetch('/api/runtime/reset',{method:'POST'});let data=await res.json();if(data.success){showNotification('Runtime reset','success');}else{showNotification('Error: '+(data.error||'Unknown error'),'error');}}catch(e){showNotification('Error: '+e,'error');}finally{document.getElementById('loading').classList.remove('active');}}\n";
+    html += "async function factoryReset(){if(!isAdmin){showNotification('Only admin can perform factory reset','warning');return;}if(!confirm('⚠️ PERINGATAN! Semua data akan terhapus!\\n\\nLanjutkan?'))return;if(!confirm('Ketik \"RESET\" untuk konfirmasi final:'))return;try{document.getElementById('loading').classList.add('active');let res=await fetch('/api/factory-reset',{method:'POST'});let data=await res.json();if(data.success){showNotification('Resetting...','warning');setTimeout(()=>window.location.reload(),2000);}else{showNotification('Error: '+(data.error||'Unknown error'),'error');document.getElementById('loading').classList.remove('active');}}catch(e){showNotification('Error: '+e,'error');document.getElementById('loading').classList.remove('active');}}\n";
+    html += "function showNotification(msg,type){let n=document.getElementById('notification');document.getElementById('notificationMessage').innerText=msg;n.className='notification show '+type;setTimeout(()=>n.classList.remove('show'),3000);}\n";
+    html += "async function loadLogs(){try{let res=await fetch('/api/logs?limit=100');let data=await res.json();if(data.logs){logs=data.logs;let h='';logs.slice().reverse().forEach(l=>{h+=`<div class=\"log-entry\"><span class=\"log-time\">${l.time||'--'}</span><span class=\"log-channel\">Relay ${l.channel||0}</span><span class=\"log-state ${l.state==='ON'?'log-on':'log-off'}\">${l.state||'OFF'}</span><span class=\"log-source\">${l.source||'unknown'}</span></div>`;});document.getElementById('logContainer').innerHTML=h;document.getElementById('logCount').innerText='('+logs.length+')';}}catch(e){console.error(e);}}\n";
+    html += "connectWebSocket();loadLogs();setInterval(loadLogs,30000);\n";
+    html += "document.getElementById('patternStart').addEventListener('focus',()=>setEditing(true));\n";
+    html += "document.getElementById('patternStart').addEventListener('blur',()=>setTimeout(()=>setEditing(false),2000));\n";
+    html += "document.getElementById('patternStop').addEventListener('focus',()=>setEditing(true));\n";
+    html += "document.getElementById('patternStop').addEventListener('blur',()=>setTimeout(()=>setEditing(false),2000));\n";
+    html += "document.getElementById('patternEnable').addEventListener('change',()=>{setEditing(true);setTimeout(()=>setEditing(false),3000);});\n";
+    html += "</script>\n";
+    html += "</body>\n";
+    html += "</html>\n";
+    
     request->send(200, "text/html", html);
   });
   
@@ -1636,15 +779,12 @@ void initWebServer() {
     schedules[channel].offM = constrain(request->getParam("offM", true)->value().toInt(), 0, 59);
     schedules[channel].enabled = request->getParam("enabled", true)->value().toInt() ? true : false;
     
-    // Reset last trigger state for this channel
-    lastTriggerState[channel] = false;
-    
     saveSchedules();
     request->send(200, "application/json", "{\"success\":true}");
   });
   
   server.on("/api/pattern/set", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!authenticateAdmin(request)) {
+    if (!authenticateAny(request)) {
       return request->requestAuthentication();
     }
     
@@ -1846,11 +986,6 @@ void initWebServer() {
     
     sysStatus.timerOnlyMode = doc["timerOnlyMode"] | false;
     
-    // Reset last trigger states
-    for (int i = 0; i < RELAY_COUNT; i++) {
-      lastTriggerState[i] = false;
-    }
-    
     request->send(200, "application/json", "{\"success\":true}");
   });
   
@@ -1880,7 +1015,6 @@ void initWebServer() {
       schedules[i].offM = 0;
       schedules[i].enabled = false;
       schedules[i].name = defaultRelayNames[i];
-      lastTriggerState[i] = false;
     }
     
     request->send(200, "application/json", "{\"success\":true,\"message\":\"Resetting in 1 second\"}");
@@ -1919,16 +1053,6 @@ void checkSystemHealth() {
                   patternActive ? "ACTIVE" : "inactive",
                   sysStatus.rtcOk ? "OK" : "ERROR");
     
-    // Print active schedules for debugging
-    for (int i = 0; i < RELAY_COUNT; i++) {
-      if (schedules[i].enabled) {
-        Serial.printf("  Timer %d: %02d:%02d - %02d:%02d | State: %s\n", 
-                      i+1, schedules[i].onH, schedules[i].onM, 
-                      schedules[i].offH, schedules[i].offM,
-                      lastTriggerState[i] ? "ON" : "OFF");
-      }
-    }
-    
     if (sysStatus.freeHeap < 20000) {
       Serial.println("⚠️ Low memory! Trimming logs...");
       if (logs.size() > 100) {
@@ -1949,7 +1073,7 @@ void setup() {
   
   Serial.println("\n\n╔════════════════════════════════════╗");
   Serial.println("║    ESP32 SCADA MASTER 3.2         ║");
-  Serial.println("║    Pattern Mode 07:00 - 18:30     ║");
+  Serial.println("║    Pattern Mode Flip-Flop         ║");
   Serial.println("╚════════════════════════════════════╝\n");
   
   esp_task_wdt_config_t wdt_config = {
@@ -1978,6 +1102,10 @@ void setup() {
                 patternSched.enabled ? "✅ ENABLED" : "❌ disabled");
   Serial.println("🔄 Relay 1 & 2: Flip-flop 45 menit");
   Serial.println("🔄 Relay 3,4,5: Rotating 20 menit");
+  Serial.println("=====================================");
+  Serial.println("🔐 Access Levels:");
+  Serial.println("   ADMIN: admin / 1234 (Full access)");
+  Serial.println("   OPERATOR: operator / 1111 (Pattern only)");
   Serial.println("=====================================");
 }
 
